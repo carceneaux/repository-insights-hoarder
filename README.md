@@ -6,6 +6,19 @@ This GitHub Action gathers repository insights and "hoards" the results in a JSO
 2. Writes the statistics to a JSON or CSV file under `<directory>/<owner>/<repository>/insights.<format>`.
 3. Commits the file to a specified branch in the repository.
 
+### How daily metrics are collected
+
+GitHub publishes a day's traffic metrics (views & clones) the following day, but not always at the same time. If the action runs before GitHub has published yesterday's metrics, they would be recorded as `0`.
+
+To avoid this, each run collects metrics for the **previous two days** (yesterday and the day before yesterday, in UTC):
+
+* **Yesterday**: A new entry is added (or the existing one updated) with the latest available metrics. These may be incomplete or `0` if GitHub hasn't published them yet.
+* **Day before yesterday**: The existing entry is refreshed with the traffic metrics GitHub has since published. Stargazer, commit, and contributor counts are point-in-time snapshots, so the values recorded on the original run are kept.
+
+As a result, every day is recorded with complete metrics by the following run, regardless of when the action is scheduled. Keep in mind that the most recent entry in the insights file may show partial metrics until the next run.
+
+The first time the action runs for a repository (or whenever the insights file has fewer than 14 entries), it also backfills the previous 14 days of available data.
+
 ### Inputs
 
 | Input Name | Description | Required | Default |
@@ -25,7 +38,7 @@ This GitHub Action gathers repository insights and "hoards" the results in a JSO
 
 ### 1. Generate a Github Token
 
-The default GitHub token has insufficient permissions. As such, a nother token must be used with required permissions. If hoarding insights for a single repository, a single token can be used. Otherwise, it's recommended to create two tokens for least privilege access.
+The default GitHub token has insufficient permissions. As such, another token must be used with required permissions. If hoarding insights for a single repository, a single token can be used. Otherwise, it's recommended to create two tokens for least privilege access.
 
 1. `insights_token`: Requires read-only permissions. This will be used to retrieve repository insights.
 2. `commit_token`: Requires write permissions to the repository where the insights will be hoarded.
@@ -75,8 +88,6 @@ This example assumes you have the following repository secrets defined:
 
 It will gather insights for the current repository and save the insights to the `repository-insights` branch in the `.insights` directory.
 
-***NOTE: Do not schedule action to run at midnight. More info can be found [here](https://github.com/carceneaux/repository-insights-hoarder/issues/13).***
-
 ```yaml
 name: Collect repository insights
 
@@ -90,7 +101,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Collect insights
-        uses: carceneaux/repository-insights-hoarder@v1.0.3
+        uses: carceneaux/repository-insights-hoarder@v1.1.0
         with:
           insights_token: ${{ secrets.INSIGHTS_TOKEN }}
 ```
@@ -98,8 +109,6 @@ jobs:
 #### 2.2 Example with gathering insights and storing them elsewhere
 
 This example fetches insights from `carceneaux/repository-insights-hoarder` and saves the results in the `storage/storage` repository:
-
-***NOTE: Do not schedule action to run at midnight. More info can be found [here](https://github.com/carceneaux/repository-insights-hoarder/issues/13).***
 
 ```yaml
 name: Collect repository insights
@@ -115,7 +124,7 @@ jobs:
     steps:
       - name: Collect insights
         id: collect-insights
-        uses: carceneaux/repository-insights-hoarder@v1.0.3
+        uses: carceneaux/repository-insights-hoarder@v1.1.0
         with:
           insights_token: ${{ secrets.INSIGHTS_TOKEN }}
           commit_token: ${{ secrets.COMMIT_TOKEN }}
@@ -129,8 +138,6 @@ jobs:
 
 This example fetches insights from **all public** repositories belonging to `carceneaux` and saves the results in the `storage/storage` repository located in the `main` branch of the root directory in the JSON format:
 
-***NOTE: Do not schedule action to run at midnight. More info can be found [here](https://github.com/carceneaux/repository-insights-hoarder/issues/13).***
-
 ```yaml
 name: Collect repository insights
 
@@ -145,7 +152,7 @@ jobs:
     steps:
       - name: Collect insights
         id: collect-insights
-        uses: carceneaux/repository-insights-hoarder@v1.0.3
+        uses: carceneaux/repository-insights-hoarder@v1.1.0
         with:
           insights_token: ${{ secrets.INSIGHTS_TOKEN }}
           commit_token: ${{ secrets.COMMIT_TOKEN }}

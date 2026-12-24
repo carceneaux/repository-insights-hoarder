@@ -83,11 +83,10 @@ async function run() {
         );
 
         let i = 14;
-        while (i != 1) {
-          // Capture the previous 14 days of data
-          const today = new Date();
-          today.setDate(today.getDate() - i);
-          let yesterdayDateString = today.toISOString().split("T")[0];
+        while (i > 2) {
+          // Capture the previous 14 days of data (the last 2 days are
+          // handled by the normal workflow below)
+          let yesterdayDateString = getDateString(i);
 
           let [yesterdayTraffic, yesterdayClones] = await Promise.all([
             getYesterdayTraffic(
@@ -119,24 +118,44 @@ async function run() {
         }
       }
 
-      // Normal workflow only capturing the previous day's data
-      const yesterdayDateString = getYesterdayDateString();
+      // Normal workflow capturing the previous 2 days of data.
+      // GitHub publishes a day's traffic metrics the following day, but not at
+      // a consistent time. Yesterday's metrics may therefore be missing (0) or
+      // incomplete when the action runs. Re-pulling the day before yesterday
+      // ensures every day is eventually recorded with complete metrics,
+      // regardless of when the action is scheduled.
+      let fileContent = insightsFile;
+      for (const daysAgo of [2, 1]) {
+        const dateString = getDateString(daysAgo);
 
-      const [yesterdayTraffic, yesterdayClones] = await Promise.all([
-        getYesterdayTraffic(octokitInsights, owner, repo, yesterdayDateString),
-        getYesterdayClones(octokitInsights, owner, repo, yesterdayDateString),
-      ]);
+        const [traffic, clones] = await Promise.all([
+          getYesterdayTraffic(octokitInsights, owner, repo, dateString),
+          getYesterdayClones(octokitInsights, owner, repo, dateString),
+        ]);
 
-      const fileContent = await generateFileContent({
-        insightsFile,
-        stargazerCount,
-        commitCount,
-        contributorsCount,
-        yesterdayTraffic,
-        yesterdayClones,
-        yesterdayDateString,
-        format,
-      });
+        fileContent = await generateFileContent({
+          insightsFile: fileContent,
+          stargazerCount,
+          commitCount,
+          contributorsCount,
+          yesterdayTraffic: traffic,
+          yesterdayClones: clones,
+          yesterdayDateString: dateString,
+          format,
+          // Stargazers/commits/contributors are point-in-time snapshots. Keep
+          // the values recorded on the original run when refreshing an older entry.
+          preserveRepoStats: daysAgo > 1,
+        });
+
+        logResults({
+          dateString,
+          stargazerCount,
+          commitCount,
+          contributorsCount,
+          yesterdayTraffic: traffic,
+          yesterdayClones: clones,
+        });
+      }
       // console.debug("File Content:", fileContent);
 
       const fileChange = await prepareFileChange({
@@ -154,14 +173,6 @@ async function run() {
       if (fileChange) {
         fileChanges.push(fileChange);
       }
-
-      logResults({
-        stargazerCount,
-        commitCount,
-        contributorsCount,
-        yesterdayTraffic,
-        yesterdayClones,
-      });
 
       // No longer setting outputs as the action is focused on committing to the repo
       // setOutputs({
@@ -189,10 +200,11 @@ async function run() {
   }
 }
 
-function getYesterdayDateString() {
-  const yesterday = new Date();
-  yesterday.setDate(yesterday.getDate() - 1);
-  return yesterday.toISOString().split("T")[0];
+// Returns the UTC date (YYYY-MM-DD) for the specified number of days ago
+function getDateString(daysAgo) {
+  const date = new Date();
+  date.setUTCDate(date.getUTCDate() - daysAgo);
+  return date.toISOString().split("T")[0];
 }
 
 async function getRepos(octokitInsights, owner) {
@@ -285,19 +297,21 @@ async function getRepoStats(octokitInsights, owner, repo) {
 }
 
 function logResults({
+  dateString,
   stargazerCount,
   commitCount,
   contributorsCount,
   yesterdayTraffic,
   yesterdayClones,
 }) {
-  console.log(`Total Stargazers: ${stargazerCount}`);
-  console.log(`Total Commits: ${commitCount}`);
-  console.log(`Total Contributors: ${contributorsCount}`);
-  console.log(`Total Views Yesterday: ${yesterdayTraffic.count}`);
-  console.log(`Total Unique Views Yesterday: ${yesterdayTraffic.uniques}`);
-  console.log(`Total Clones Yesterday: ${yesterdayClones.count}`);
-  console.log(`Total Unique Clones Yesterday: ${yesterdayClones.uniques}`);
+  console.log(`Insights for ${dateString}:`);
+  console.log(`  Total Stargazers: ${stargazerCount}`);
+  console.log(`  Total Commits: ${commitCount}`);
+  console.log(`  Total Contributors: ${contributorsCount}`);
+  console.log(`  Total Views: ${yesterdayTraffic.count}`);
+  console.log(`  Total Unique Views: ${yesterdayTraffic.uniques}`);
+  console.log(`  Total Clones: ${yesterdayClones.count}`);
+  console.log(`  Total Unique Clones: ${yesterdayClones.uniques}`);
 }
 
 // function setOutputs({
@@ -397,6 +411,7 @@ async function generateFileContent({
   yesterdayClones,
   yesterdayDateString,
   format,
+  preserveRepoStats = false,
 }) {
   const newEntry = {
     date: yesterdayDateString,
@@ -422,6 +437,12 @@ async function generateFileContent({
 
       if (existingEntryIndex !== -1) {
         // Update the existing entry
+        if (preserveRepoStats) {
+          const existing = existingData[existingEntryIndex];
+          newEntry.stargazers = existing.stargazers;
+          newEntry.commits = existing.commits;
+          newEntry.contributors = existing.contributors;
+        }
         existingData[existingEntryIndex] = newEntry;
       } else {
         // Add the new entry
@@ -448,6 +469,13 @@ async function generateFileContent({
       const existingEntryIndex = csvLines.findIndex((line) =>
         line.startsWith(newEntry.date)
       );
+
+      if (existingEntryIndex !== -1 && preserveRepoStats) {
+        const existing = csvLines[existingEntryIndex].split(",");
+        newEntry.stargazers = existing[csvHeaders.indexOf("stargazers")];
+        newEntry.commits = existing[csvHeaders.indexOf("commits")];
+        newEntry.contributors = existing[csvHeaders.indexOf("contributors")];
+      }
 
       const csvLine = csvHeaders.map((header) => newEntry[header]).join(",");
 

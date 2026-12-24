@@ -1336,4 +1336,188 @@ describe("Repository Insights Hoarder - Unit Tests", () => {
       expect(octokitCommit.rest.git.createBlob).toHaveBeenCalled();
     });
   });
+  describe("Two-day metrics refresh", () => {
+    const utcDate = (daysAgo) => {
+      const d = new Date();
+      d.setUTCDate(d.getUTCDate() - daysAgo);
+      return d.toISOString().split("T")[0];
+    };
+
+    const setupMocks = ({ format, existingContent }) => {
+      core.getInput = jest.fn((key) => {
+        const inputs = {
+          insights_token: "insights-token",
+          commit_token: "commit-token",
+          owner: "test-owner",
+          repository: "test-repo",
+          format,
+          hoard_owner: "hoard-owner",
+          hoard_repo: "hoard-repo",
+          branch: "test-branch",
+          directory: ".insights",
+        };
+        return inputs[key] || "";
+      });
+
+      octokitInsights.graphql.mockResolvedValue({
+        repository: {
+          stargazerCount: 999,
+          defaultBranchRef: {
+            target: {
+              history: {
+                totalCount: 888,
+                nodes: [{ author: { user: { login: "user1" } } }],
+              },
+            },
+          },
+        },
+      });
+
+      // GitHub has now published full metrics for both days
+      octokitInsights.rest.repos.getViews.mockResolvedValue({
+        data: {
+          views: [
+            { timestamp: `${utcDate(2)}T00:00:00Z`, count: 40, uniques: 20 },
+            { timestamp: `${utcDate(1)}T00:00:00Z`, count: 30, uniques: 15 },
+          ],
+        },
+      });
+      octokitInsights.rest.repos.getClones.mockResolvedValue({
+        data: {
+          clones: [
+            { timestamp: `${utcDate(2)}T00:00:00Z`, count: 8, uniques: 4 },
+            { timestamp: `${utcDate(1)}T00:00:00Z`, count: 6, uniques: 3 },
+          ],
+        },
+      });
+
+      octokitCommit.rest.repos.getContent.mockResolvedValue({
+        data: { content: Buffer.from(existingContent).toString("base64") },
+      });
+      octokitCommit.rest.git.getRef.mockResolvedValue({
+        data: { object: { sha: "abc123" } },
+      });
+      octokitCommit.rest.git.getCommit.mockResolvedValue({
+        data: { tree: { sha: "tree123" } },
+      });
+      octokitCommit.rest.git.createBlob.mockResolvedValue({
+        data: { sha: "blob123" },
+      });
+      octokitCommit.rest.git.createTree.mockResolvedValue({
+        data: { sha: "newtree123" },
+      });
+      octokitCommit.rest.git.createCommit.mockResolvedValue({
+        data: { sha: "commit123" },
+      });
+      octokitCommit.rest.git.updateRef.mockResolvedValue({ data: {} });
+    };
+
+    // 14 entries from 15 days ago through 2 days ago. The entry for 2 days ago
+    // was recorded before GitHub published its metrics, so it shows 0.
+    const existingEntries = () =>
+      Array.from({ length: 14 }, (_, i) => {
+        const daysAgo = 15 - i;
+        const zeroed = daysAgo === 2;
+        return {
+          date: utcDate(daysAgo),
+          stargazers: 100,
+          commits: 50,
+          contributors: 10,
+          traffic_views: zeroed ? 0 : 5,
+          traffic_uniques: zeroed ? 0 : 2,
+          clones_count: zeroed ? 0 : 3,
+          clones_uniques: zeroed ? 0 : 1,
+        };
+      });
+
+    it("should refresh the day before yesterday and add yesterday (JSON)", async () => {
+      setupMocks({
+        format: "json",
+        existingContent: JSON.stringify(existingEntries()),
+      });
+
+      await run();
+
+      expect(core.setFailed).not.toHaveBeenCalled();
+      const content = JSON.parse(
+        octokitCommit.rest.git.createBlob.mock.calls[0][0].content
+      );
+
+      expect(content).toHaveLength(15);
+
+      const dayBefore = content.find((e) => e.date === utcDate(2));
+      expect(dayBefore).toEqual({
+        date: utcDate(2),
+        // Snapshot stats from the original run are preserved
+        stargazers: 100,
+        commits: 50,
+        contributors: 10,
+        // Traffic metrics are refreshed with the published values
+        traffic_views: 40,
+        traffic_uniques: 20,
+        clones_count: 8,
+        clones_uniques: 4,
+      });
+
+      const yesterday = content.find((e) => e.date === utcDate(1));
+      expect(yesterday).toEqual({
+        date: utcDate(1),
+        stargazers: 999,
+        commits: 888,
+        contributors: 1,
+        traffic_views: 30,
+        traffic_uniques: 15,
+        clones_count: 6,
+        clones_uniques: 3,
+      });
+
+      // Older entries are untouched
+      expect(content.find((e) => e.date === utcDate(3)).traffic_views).toBe(5);
+    });
+
+    it("should refresh the day before yesterday and add yesterday (CSV)", async () => {
+      const headers =
+        "date,stargazers,commits,contributors,traffic_views,traffic_uniques,clones_count,clones_uniques";
+      const rows = existingEntries().map((e) =>
+        [
+          e.date,
+          e.stargazers,
+          e.commits,
+          e.contributors,
+          e.traffic_views,
+          e.traffic_uniques,
+          e.clones_count,
+          e.clones_uniques,
+        ].join(",")
+      );
+      setupMocks({
+        format: "csv",
+        existingContent: [headers, ...rows].join("\n"),
+      });
+
+      await run();
+
+      expect(core.setFailed).not.toHaveBeenCalled();
+      const lines = octokitCommit.rest.git.createBlob.mock.calls[0][0].content
+        .split("\n")
+        .filter((l) => l.trim() !== "");
+
+      expect(lines).toHaveLength(16); // header + 15 entries
+      expect(lines).toContain(`${utcDate(2)},100,50,10,40,20,8,4`);
+      expect(lines).toContain(`${utcDate(1)},999,888,1,30,15,6,3`);
+      expect(lines).toContain(`${utcDate(3)},100,50,10,5,2,3,1`);
+    });
+
+    it("should request metrics for both yesterday and the day before yesterday", async () => {
+      setupMocks({
+        format: "json",
+        existingContent: JSON.stringify(existingEntries()),
+      });
+
+      await run();
+
+      expect(octokitInsights.rest.repos.getViews).toHaveBeenCalledTimes(2);
+      expect(octokitInsights.rest.repos.getClones).toHaveBeenCalledTimes(2);
+    });
+  });
 });
